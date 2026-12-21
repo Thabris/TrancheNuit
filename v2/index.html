@@ -21,7 +21,8 @@
    TRANCHE-NUIT II · NÉO-EDO
    La Nuit a dévoré Néo-Edo. Tu es son dernier samouraï : un robot, un sabre, la foudre.
    Un seul geste : foncer. Chaque Ombre tranchée recharge ton élan et rallume la ville.
-   Tout tient dans ce fichier : la ville, le samouraï et la musique sont dessinés et joués par le code.
+   La ville, le samouraï, les bruitages et la « techno samouraï » sont dessinés et joués par le code.
+   Seule exception : le morceau du dossier musique/, « Ninja Anthem EDM Beat » d'ISAo (voir CREDITS.md).
    ══════════════════════════════════════════════════════════════════ */
 
 // ───────────────────────── Utilitaires ─────────────────────────
@@ -62,11 +63,20 @@ const AUTOPLAY = params.has('bot');                       // ?bot : le jeu se jo
 const FAST = clamp(parseInt(params.get('fast') || '1', 10) || 1, 1, 32);
 const ZOOM = clamp(parseFloat(params.get('zoom') || '1') || 1, 0.5, 4);   // ?zoom=3 : voir les dessins de près (test)
 
-// ───────────────────────── Son (100 % synthétisé) ─────────────────────────
-// Techno samouraï : un pied à 132 BPM, des taikos, un koto et un shamisen pincés, une flûte de bambou.
+// ───────────────────────── Son ─────────────────────────
+// Les bruitages sont synthétisés. Deux musiques au choix (touche B) :
+//  · le morceau « Ninja Anthem EDM Beat » d'ISAo, lu depuis le dossier musique/ ;
+//  · la techno samouraï du jeu, synthétisée : un pied à 132 BPM, des taikos, un koto et un shamisen pincés, une flûte de bambou.
 const Sound = (() => {
   let ac = null, master, comp, sfxBus, musBus, musFilter, noiseBuf;
   let muted = store.get('muted', false), mood = 0, nextT = 0, step = 0, t0 = 0, lastKill = 0;
+  // Le morceau enregistré : « SOUND AIRYLUVS by ISAo », https://airyluvs.com/ (licence OGA-BY 3.0).
+  // Une simple balise audio, pour qu'il joue aussi quand le jeu est ouvert par double-clic. S'il manque, le synthé reprend.
+  // Mesuré : 120 BPM, premier temps à 0 s, et un niveau 9 dB au-dessus du synthé, d'où son volume à 0,34.
+  // (Sur iPhone, le volume d'une balise audio ne se règle pas : le morceau y jouerait plus fort que les bruitages.)
+  const TRACK = { src: 'musique/ninja-anthem-edm-beat.mp3', name: 'NINJA ANTHEM EDM BEAT', by: 'SOUND AIRYLUVS by ISAo', beat: 60 / 120, vol: 0.34 };
+  const TVOL = [0.47, 0.87, 0.94, 1];                     // sa part de volume selon l'intensité : en retrait au menu et en pause
+  let wantTrack = store.get('track', true), track = null, trackKo = false, tvol = 0, ctSeen = -1, ctAt = 0;
   const STEP = 60 / 132 / 4;                              // double-croche à 132 BPM
   const FILT = [900, 2600, 6000, 13000];                  // ouverture du filtre selon l'intensité
   const midi = (m) => 440 * Math.pow(2, (m - 69) / 12);
@@ -87,7 +97,7 @@ const Sound = (() => {
   const plucks = new Map();
 
   function init() {
-    if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+    if (ac) { if (ac.state === 'suspended') ac.resume(); trackPlay(); return; }
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
     try {
@@ -107,9 +117,48 @@ const Sound = (() => {
       for (let i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
       nextT = ac.currentTime + 0.08; t0 = nextT; step = 0;
       setInterval(pump, 30);
-    } catch (e) { ac = null; }
+    } catch (e) { ac = null; return; }
+    applyMusic();
   }
   const when = (o) => (o.at !== undefined ? o.at : ac.currentTime + (o.t || 0));
+
+  // Le morceau enregistré
+  const trackOn = () => wantTrack && !trackKo;
+  function trackLost() {                                  // fichier absent ou illisible : la musique du jeu reprend
+    if (trackKo) return;
+    trackKo = true;
+    applyMusic();
+  }
+  function trackLoad() {                                  // préparé dès l'ouverture du jeu : on sait tout de suite s'il manque
+    if (track || trackKo) return;
+    try {
+      track = new Audio(TRACK.src);
+      track.loop = true; track.preload = 'auto'; track.volume = 0; track.muted = muted;
+      track.addEventListener('error', trackLost);
+    } catch (e) { track = null; trackLost(); }
+  }
+  function trackPlay() {                                  // sans geste du joueur le navigateur refuse : on réessaie au geste suivant
+    if (!ac || !trackOn() || document.hidden) return;
+    trackLoad();
+    if (!track || !track.paused) return;
+    try {
+      const p = track.play();
+      if (p && p.catch) p.catch((e) => { if (e && e.name !== 'NotAllowedError' && e.name !== 'AbortError') trackLost(); });
+    } catch (e) { trackLost(); }
+  }
+  function applyMusic() {                                 // une seule musique à la fois : l'autre se tait
+    if (!ac) return;
+    const on = trackOn();
+    musBus.gain.setTargetAtTime(on ? 0 : 0.5, ac.currentTime, 0.03);
+    if (on) { tvol = 0; if (track) track.volume = 0; trackPlay(); }
+    else { if (track) track.pause(); step = 0; nextT = ac.currentTime + 0.1; t0 = nextT; }
+  }
+  function swap() {                                       // touche B : d'une musique à l'autre
+    if (trackKo) return;                                  // pas de morceau : la musique du jeu continue
+    wantTrack = !wantTrack; store.set('track', wantTrack);
+    applyMusic();
+  }
+  const music = () => ({ track: trackOn(), lost: trackKo, name: TRACK.name, by: TRACK.by });
 
   function tone(f, dur, vol, o = {}) {
     if (!ac) return;
@@ -240,7 +289,15 @@ const Sound = (() => {
     }
   }
   function pump() {
-    if (!ac || ac.state !== 'running') return;
+    if (!ac) return;
+    if (trackOn()) {                                      // le morceau joue : le séquenceur se tait, il ne reste qu'à doser le volume
+      if (track) {
+        const d = TVOL[mood] * TRACK.vol - tvol;
+        if (Math.abs(d) > 0.001) { tvol += d * 0.14; track.volume = clamp(tvol, 0, 1); }
+      }
+      return;
+    }
+    if (ac.state !== 'running') return;
     const t = ac.currentTime;
     if (nextT < t - 0.25) { nextT = t + 0.05; t0 = nextT - step * STEP; }
     while (nextT < t + 0.14) { playStep(step, nextT); nextT += STEP; step = (step + 1) & 63; }
@@ -291,23 +348,36 @@ const Sound = (() => {
     if (ac) musFilter.frequency.setTargetAtTime(FILT[m], ac.currentTime, 0.3);
   }
   function beat() {                                       // phase du temps, 0 = sur le pied
-    const t = ac && ac.state === 'running' ? ac.currentTime - t0 : performance.now() / 1000;
-    const b = t / (STEP * 4);
+    let t = performance.now() / 1000, len = STEP * 4;
+    if (trackOn()) {
+      len = TRACK.beat;
+      if (track && !track.paused) {                       // l'heure du morceau n'avance parfois que par à-coups : on prolonge entre deux
+        const ct = track.currentTime, p = performance.now();
+        if (ct !== ctSeen) { ctSeen = ct; ctAt = p; }
+        t = ct + Math.min(0.25, (p - ctAt) / 1000);
+      }
+    } else if (ac && ac.state === 'running') t = ac.currentTime - t0;
+    const b = t / len;
     return b - Math.floor(b);
   }
   function toggleMute() {
     muted = !muted; store.set('muted', muted);
     if (ac) master.gain.setTargetAtTime(muted ? 0 : 0.85, ac.currentTime, 0.02);
+    if (track) track.muted = muted;
   }
   function hush(v) {                                      // page cachée : la musique se tait, elle reprend au retour
     if (!ac) return;
     const p = v ? ac.suspend() : ac.resume();
     if (p && p.catch) p.catch(() => {});
+    if (!v) trackPlay(); else if (track) track.pause();
   }
-  // pour les tests : l'état du séquenceur, et une prise de mesure sur la sortie
-  const info = () => ({ state: ac ? ac.state : 'off', step, mood, notes: plucks.size });
+  // pour les tests : l'état du séquenceur et du morceau, et une prise de mesure sur la sortie
+  const info = () => ({ state: ac ? ac.state : 'off', step, mood, notes: plucks.size, music: trackOn() ? 'morceau' : 'synthe', lost: trackKo,
+                        track: track ? { t: +track.currentTime.toFixed(3), vol: +track.volume.toFixed(3), paused: track.paused, muted: track.muted,
+                                         ready: track.readyState, dur: +(track.duration || 0).toFixed(3), loop: track.loop } : null });
   const tap = () => { if (!ac) return null; const an = ac.createAnalyser(); an.fftSize = 2048; master.connect(an); return { an, comp, mus: musBus, sfx: sfxBus }; };
-  return { init, fx, setMood, beat, toggleMute, isMuted: () => muted, hush, info, tap };
+  if (wantTrack) trackLoad();
+  return { init, fx, setMood, beat, toggleMute, isMuted: () => muted, hush, info, tap, swap, music };
 })();
 
 // ───────────────────────── Canvas ─────────────────────────
@@ -705,7 +775,7 @@ let hitStop = 0, slowmo = 0, tscale = 1, shake = 0, flash = 0, flashCol = '#ffff
 let score = 0, shown = 0, combo = 0, comboT = 0, comboMax = 2.6, comboPop = 0, bestCombo = 0, kills = 0, bestMulti = 0;
 let od = 0, wave = 0, waveT = 0, spawnT = 0, runT = 0, overT = 0, demoWait = 0, botT = 0;
 let boomN = 0, boomT = 0, zapN = 0, zapX = 0, zapY = 0;
-let banner = null, callout = null, newRecord = false, beatBest = false;
+let banner = null, callout = null, tune = null, newRecord = false, beatBest = false;
 let best = store.get('best', 0), bestComboAll = store.get('combo', 0), plays = store.get('plays', 0);
 const enemies = [], portals = [], bullets = [], parts = [], pops = [], corpses = [], trails = [], bolts = [], rings = [], lights = [], strikes = [], pickups = [], slashes = [], scarf = [];
 const mouse = { x: 0, y: 0, seen: false, touch: window.matchMedia ? window.matchMedia('(pointer: coarse)').matches : false };
@@ -732,6 +802,14 @@ function pop(txt, x, y, col, size = 14, life = 0.8) {
 function ring(x, y, r1, col, life = 0.4, w = 5) { rings.push({ x, y, r0: 6, r1, col, t: 0, life, w }); }
 function light(x, y, r, col, life = 12) { lights.push({ x, y, r, col, t: 0, life }); if (lights.length > 150) lights.shift(); }
 function say(title, sub) { callout = { title, sub, t: 0, life: 1.6 }; }
+function musicLine() {                                    // la musique qui joue, et à qui on la doit
+  const m = Sound.music();
+  return '♪  ' + (m.track ? m.name + '  ·  ' + m.by : 'TECHNO SAMOURAÏ  ·  musique du jeu');
+}
+function swapMusic() {
+  Sound.swap();
+  tune = { txt: Sound.music().lost ? '♪  MORCEAU INTROUVABLE  ·  la musique du jeu continue' : musicLine(), t: 0, life: 2.6 };
+}
 function addShake(a) { shake = Math.min(1, shake + a); }
 function makeBolt(x0, y0, x1, y1) {
   const d = Math.hypot(x1 - x0, y1 - y0) || 1, n = Math.max(2, Math.round(d / 26));
@@ -1437,6 +1515,7 @@ function update(rdt) {
 }
 function tick(rdt) {
   now += rdt;
+  if (tune) { tune.t += rdt; if (tune.t > tune.life) tune = null; }
   if (!paused) update(rdt);
 }
 
@@ -1858,6 +1937,7 @@ function drawHud() {
     text(callout.title, cx, H * 0.255, 34 * sc, '#ffe14a', { heavy: 1, alpha: a, outline: 5, glow: '#ff9838' });
     if (callout.sub) text(callout.sub, cx, H * 0.255 + 36, 16, '#ffffff', { heavy: 1, alpha: a, outline: 4 });
   }
+  if (!paused) drawTune(H - 68);
   if (plays < 2 && !AUTOPLAY) {                            // les premières secondes, on explique en jouant
     let h = null;
     if (kills < 3) h = (mouse.touch ? 'TOUCHE' : 'CLIQUE') + ' pour foncer à travers les Ombres';
@@ -1865,6 +1945,11 @@ function drawHud() {
     else if (kills < 30) h = "Vise les groupes : plus tu en tranches d'un coup, plus ça rapporte";
     if (h) text(h, cx, H - 88, 17, '#ffffff', { alpha: 0.78 + 0.2 * Math.sin(now * 4), outline: 4 });
   }
+}
+function drawTune(y) {                                    // on vient de changer de musique : son nom s'affiche un instant
+  if (!tune) return;
+  const a = Math.min(1, tune.t * 6) * Math.min(1, (tune.life - tune.t) * 2);
+  text(tune.txt, W / 2, y, 13, '#ffffff', { alpha: 0.9 * a, outline: 4 });
 }
 function drawMenu() {
   ctx.fillStyle = 'rgba(4,5,12,0.36)'; ctx.fillRect(0, 0, W, H);
@@ -1912,12 +1997,13 @@ function drawMenu() {
   } else {
     text('CLIC  —  foncer à travers les Ombres', cx, ky, 14, dim, { outline: 3.5 });
     text('ESPACE ou CLIC DROIT  —  déchaîner la FOUDRE quand la jauge est pleine', cx, ky + 24, 14, dim, { outline: 3.5 });
-    text('P  pause     ·     M  son', cx, ky + 48, 14, dim, { outline: 3.5 });
+    text('P  pause     ·     M  son     ·     B  musique', cx, ky + 48, 14, dim, { outline: 3.5 });
   }
   if (best > 0) {
     const r = RANKS[rankOf(best)];
     text('RECORD  ' + fmt(best) + '     ·     RANG  ' + r[1], cx, H * 0.91, 15, r[2], { heavy: 1, ls: 2, outline: 4 });
   }
+  text(musicLine(), cx, H - 20, 12, 'rgba(255,255,255,0.62)', { outline: 3.5 });
 }
 function drawOver() {
   const a = Math.min(1, overT * 2), cx = W / 2, cy = H / 2;
@@ -1956,11 +2042,14 @@ function drawOver() {
     text((mouse.touch ? 'TOUCHE' : 'CLIQUE') + ' POUR REJOUER', cx, cy + 216, 25, '#ffffff',
          { heavy: 1, ls: 4, alpha: 0.6 + 0.4 * Math.sin(now * 5), glow: C_PLAYER });
   }
+  drawTune(Math.min(H - 24, cy + 262));
 }
 function drawPause() {
   ctx.fillStyle = 'rgba(4,5,12,0.7)'; ctx.fillRect(0, 0, W, H);
   text('PAUSE', W / 2, H / 2 - 16, 60, '#ffffff', { heavy: 1, ls: 10, glow: C_PLAYER });
   text((mouse.touch ? 'Touche' : 'Clique') + ' pour reprendre', W / 2, H / 2 + 38, 16, 'rgba(255,255,255,0.7)');
+  if (!mouse.touch) text('B  changer de musique     ·     M  son', W / 2, H / 2 + 76, 13, 'rgba(255,255,255,0.5)');
+  text(musicLine(), W / 2, H / 2 + 100, 12, 'rgba(255,255,255,0.62)');
 }
 function drawCursor() {
   if (mouse.touch || !mouse.seen || AUTOPLAY) return;
@@ -2051,6 +2140,7 @@ window.addEventListener('keydown', (ev) => {
     else if (state === ST.MENU || overT > 0.8) begin();
   } else if (k === 'p' || k === 'escape') setPaused(!paused);
   else if (k === 'm') Sound.toggleMute();
+  else if (k === 'b') swapMusic();
   else if (k === 'r' && state !== ST.MENU) begin();
 });
 window.addEventListener('blur', () => { if (!AUTOPLAY) setPaused(true); });
