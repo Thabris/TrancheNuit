@@ -64,11 +64,11 @@ const FAST = clamp(parseInt(params.get('fast') || '1', 10) || 1, 1, 32);
 const ZOOM = clamp(parseFloat(params.get('zoom') || '1') || 1, 0.5, 4);   // ?zoom=3 : voir les dessins de près (test)
 
 // ───────────────────────── Son ─────────────────────────
-// Les bruitages sont synthétisés. Deux musiques au choix (touche B) :
+// Les bruitages sont synthétisés, façon techno : coups de synthé, claps, zaps. Deux musiques au choix (touche B) :
 //  · le morceau « Ninja Anthem EDM Beat » d'ISAo, lu depuis le dossier musique/ ;
 //  · la techno samouraï du jeu, synthétisée : un pied à 132 BPM, des taikos, un koto et un shamisen pincés, une flûte de bambou.
 const Sound = (() => {
-  let ac = null, master, comp, sfxBus, musBus, musFilter, noiseBuf;
+  let ac = null, master, limit, comp, sfxBus, hitBus, musBus, musFilter, noiseBuf;
   let muted = store.get('muted', false), mood = 0, nextT = 0, step = 0, t0 = 0, lastKill = 0;
   // Le morceau enregistré : « SOUND AIRYLUVS by ISAo », https://airyluvs.com/ (licence OGA-BY 3.0).
   // Une simple balise audio, pour qu'il joue aussi quand le jeu est ouvert par double-clic. S'il manque, le synthé reprend.
@@ -82,8 +82,11 @@ const Sound = (() => {
   const midi = (m) => 440 * Math.pow(2, (m - 69) / 12);
   // la gamme japonaise « in », sur ré : ré, mi bémol, sol, la, si bémol
   const SC = [62, 63, 67, 69, 70, 74, 75, 79, 81, 82, 86, 87];
-  const KSC = [0, 1, 5, 6, 10];                           // la même en partant du la : les notes du combo
-  const note = (i) => 220 * Math.pow(2, Math.floor(i / 5) + KSC[i % 5] / 12);
+  // Les notes des bruitages suivent la musique en cours : cinq notes, dont la troisième est la tonique.
+  // Avec la musique du jeu, la même gamme « in » en partant du la. Avec le morceau, mesuré en do dièse mineur
+  // et accordé au diapason : sol dièse, si, do dièse, mi, fa dièse.
+  const KSC = [0, 1, 5, 6, 10], TSC = [0, 3, 5, 8, 10];
+  const note = (i) => (trackOn() ? 207.65 : 220) * Math.pow(2, Math.floor(i / 5) + (trackOn() ? TSC : KSC)[i % 5] / 12);
   const BASS = [38, 38, 34, 33];
   const _ = -1;
   const KOTO = [                                          // la mélodie du koto, sur quatre mesures
@@ -106,8 +109,19 @@ const Sound = (() => {
       comp.threshold.value = -16; comp.knee.value = 12; comp.ratio.value = 5;
       comp.attack.value = 0.003; comp.release.value = 0.18;
       master = ac.createGain(); master.gain.value = muted ? 0 : 0.85;
-      comp.connect(master); master.connect(ac.destination);
+      // un plafond en sortie (0,66) : même au plus fort, il reste la place du morceau, qui joue à côté
+      limit = ac.createWaveShaper();
+      const lc = new Float32Array(2049);
+      for (let i = 0; i < 2049; i++) { const v = i / 1024 - 1, a = Math.abs(v); lc[i] = Math.sign(v) * (a <= 0.5 ? a : 0.5 + 0.16 * Math.tanh((a - 0.5) / 0.16)); }
+      limit.curve = lc;
+      comp.connect(master); master.connect(limit); limit.connect(ac.destination);
       sfxBus = ac.createGain(); sfxBus.gain.value = 0.9; sfxBus.connect(comp);
+      // les coups de sabre passent par une saturation : du grain, et un plafond quand ils s'empilent
+      hitBus = ac.createGain(); hitBus.gain.value = 2.2;
+      const sat = ac.createWaveShaper(), curve = new Float32Array(513), post = ac.createGain();
+      for (let i = 0; i < 513; i++) curve[i] = Math.tanh(1.6 * (i / 256 - 1)) / Math.tanh(1.6);
+      sat.curve = curve; sat.oversample = '2x'; post.gain.value = 0.62;
+      hitBus.connect(sat); sat.connect(post); post.connect(sfxBus);
       musFilter = ac.createBiquadFilter(); musFilter.type = 'lowpass'; musFilter.Q.value = 0.9;
       musFilter.frequency.value = FILT[mood];
       musBus = ac.createGain(); musBus.gain.value = 0.5; musBus.connect(musFilter); musFilter.connect(comp);
@@ -121,6 +135,7 @@ const Sound = (() => {
     applyMusic();
   }
   const when = (o) => (o.at !== undefined ? o.at : ac.currentTime + (o.t || 0));
+  const dest = (o) => (o.mus ? musBus : o.hit ? hitBus : sfxBus);
 
   // Le morceau enregistré
   const trackOn = () => wantTrack && !trackKo;
@@ -165,11 +180,11 @@ const Sound = (() => {
     const t = when(o), osc = ac.createOscillator(), g = ac.createGain();
     osc.type = o.type || 'sine';
     osc.frequency.setValueAtTime(f, t);
-    if (o.to) osc.frequency.exponentialRampToValueAtTime(Math.max(1, o.to), t + dur);
+    if (o.to) osc.frequency.exponentialRampToValueAtTime(Math.max(1, o.to), t + (o.sw || dur));   // sw : la hauteur glisse plus vite que le son ne s'éteint
     g.gain.setValueAtTime(0.0001, t);
     g.gain.linearRampToValueAtTime(vol, t + (o.atk || 0.004));
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    osc.connect(g); g.connect(o.mus ? musBus : sfxBus);
+    osc.connect(g); g.connect(dest(o));
     osc.start(t); osc.stop(t + dur + 0.03);
   }
   function noise(dur, vol, o = {}) {
@@ -179,9 +194,10 @@ const Sound = (() => {
     fl.type = o.type || 'lowpass'; fl.Q.value = o.q || 0.8;
     fl.frequency.setValueAtTime(o.f || 1200, t);
     if (o.to) fl.frequency.exponentialRampToValueAtTime(Math.max(20, o.to), t + dur);
-    g.gain.setValueAtTime(vol, t);
+    g.gain.setValueAtTime(o.atk ? 0.0001 : vol, t);
+    if (o.atk) g.gain.linearRampToValueAtTime(vol, t + o.atk);   // un souffle qui enfle au lieu de claquer
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    src.connect(fl); fl.connect(g); g.connect(o.mus ? musBus : sfxBus);
+    src.connect(fl); fl.connect(g); g.connect(dest(o));
     src.start(t, Math.random() * 1.5); src.stop(t + dur + 0.03);
   }
   // une peau frappée : la hauteur tombe d'un coup, puis le son s'éteint
@@ -192,8 +208,28 @@ const Sound = (() => {
     osc.frequency.exponentialRampToValueAtTime(f, t + (o.dt || 0.05));
     g.gain.setValueAtTime(vol, t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    osc.connect(g); g.connect(o.mus ? musBus : sfxBus);
+    osc.connect(g); g.connect(dest(o));
     osc.start(t); osc.stop(t + dur + 0.03);
+  }
+  // un coup de synthé rave : des dents de scie désaccordées derrière un filtre qui se referme d'un coup
+  function stab(f, dur, vol, o = {}) {
+    if (!ac) return;
+    const t = when(o), fl = ac.createBiquadFilter(), g = ac.createGain();
+    const fs = o.chord ? [f, f * 1.5, f * 2] : [f];        // la note seule, ou avec sa quinte et son octave
+    const lo = Math.max(220, f * 1.4), hi = Math.max(lo * 1.3, Math.min(12000, f * (o.open || 10)));
+    fl.type = 'lowpass'; fl.Q.value = o.q || 7;
+    fl.frequency.setValueAtTime(hi, t);
+    fl.frequency.exponentialRampToValueAtTime(lo, t + dur * 0.85);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(vol / fs.length, t + 0.003);
+    if (o.hold) g.gain.setValueAtTime(vol / fs.length, t + o.hold);   // tenu un instant avant de s'éteindre
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    for (const fq of fs) for (const d of [-11, 11]) {
+      const osc = ac.createOscillator();
+      osc.type = 'sawtooth'; osc.frequency.value = fq; osc.detune.value = d;
+      osc.connect(fl); osc.start(t); osc.stop(t + dur + 0.03);
+    }
+    fl.connect(g); g.connect(dest(o));
   }
   // une corde pincée (Karplus-Strong), calculée une seule fois par note
   function pluckBuf(f, bright) {
@@ -231,7 +267,7 @@ const Sound = (() => {
     src.buffer = pluckBuf(f, o.bright);
     src.playbackRate.value = f / src.buffer.f0;
     g.gain.setValueAtTime(vol, t);
-    src.connect(g); g.connect(o.mus ? musBus : sfxBus);
+    src.connect(g); g.connect(dest(o));
     src.start(t);
     if (o.dur) { g.gain.setTargetAtTime(0.0001, t + o.dur, 0.025); src.stop(t + o.dur + 0.2); }
   }
@@ -257,6 +293,8 @@ const Sound = (() => {
   const don = (t, v, mus) => { drum(68, 0.55, v, { at: t, mus, drop: 1.85, dt: 0.07 }); noise(0.1, v * 0.5, { at: t, mus, f: 420, to: 90 }); };          // le grand tambour
   const doko = (t, v, hi) => { drum(hi ? 208 : 152, 0.15, v, { at: t, mus: 1, drop: 1.45, dt: 0.028 }); noise(0.028, v * 0.4, { at: t, mus: 1, type: 'bandpass', f: 950, q: 1.2 }); };
   const ka = (t, v, mus) => { tone(1180, 0.04, v, { at: t, mus, type: 'square' }); tone(2390, 0.03, v * 0.55, { at: t, mus }); };                           // deux bois qui claquent
+  const clap = (t, v) => { for (let j = 0; j < 3; j++) noise(0.014, v, { at: t + j * 0.011, type: 'bandpass', f: 1500, q: 1.2 }); noise(0.14, v * 0.8, { at: t + 0.032, type: 'bandpass', f: 1300, q: 0.9 }); };   // le clap : trois claques serrées, puis la traîne
+  const snare = (t, v) => { noise(0.07, v, { at: t, type: 'bandpass', f: 2200, q: 0.7 }); drum(185, 0.06, v * 0.6, { at: t, drop: 1.5, dt: 0.02 }); };
 
   // Musique : une boucle de 4 mesures dont les couches s'ajoutent avec le combo
   function playStep(s, t) {
@@ -303,43 +341,82 @@ const Sound = (() => {
     while (nextT < t + 0.14) { playStep(step, nextT); nextT += STEP; step = (step + 1) & 63; }
   }
 
+  // Bruitages. Les notes passent par note() : elles restent dans le ton de la musique en cours.
   const fx = {
-    dash() {                                              // le sabre fend l'air
-      noise(0.15, 0.2, { type: 'bandpass', f: 3400, to: 520, q: 1.1 });
-      tone(3140, 0.22, 0.03); tone(4390, 0.17, 0.02); tone(900, 0.1, 0.05, { to: 240 });
+    dash() {                                              // l'élan : un souffle serré qui monte
+      noise(0.13, 0.55, { type: 'bandpass', f: 900, to: 8000, q: 1.5, atk: 0.03 });
+      tone(180, 0.1, 0.08, { type: 'sawtooth', to: 720, atk: 0.02 });
     },
-    kill(c) {                                             // la note monte avec le combo
+    kill(c, cause) {                                      // le coup de sabre techno, et une note de synthé qui monte avec le combo
       if (!ac) return;
       const at = Math.max(ac.currentTime, lastKill + 0.034);
       if (at - ac.currentTime > 0.5) return;
+      const punch = clamp((at - lastKill) / 0.15, 0.3, 1); // en rafale, seul le premier coup tape plein grave
       lastKill = at;
       const f = note(c < 15 ? c : 10 + (c % 5));
-      pluck(f, 0.26, { at });
-      tone(f, 0.18, 0.1, { at, type: 'triangle' });
-      noise(0.05, 0.14, { at, type: 'highpass', f: 3500 });
+      if (cause !== 'dash') { stab(f, 0.13, 0.08, { at }); noise(0.03, 0.1, { at, type: 'highpass', f: 5000 }); return; }   // foudre, explosion : la note seule, sans lame
+      stab(f, 0.2, 0.11, { at: at + 0.02, hold: 0.05 });    // la note arrive juste derrière le coup, pour qu'on l'entende
+      const H = { at, hit: 1 };
+      drum(55, 0.2, 0.3 * punch, { ...H, drop: 3.4, dt: 0.04 });                               // le coup de pied
+      tone(2600 + 60 * Math.min(c, 20), 0.15, 0.3, { ...H, type: 'sawtooth', to: note(2), sw: 0.045, atk: 0.001 });   // le zap qui plonge jusqu'à la tonique
+      noise(0.09, 0.55, { ...H, type: 'bandpass', f: 2000, q: 0.6 });                          // la claque
+      noise(0.26, 0.45, { ...H, type: 'bandpass', f: 8000, to: 2000, q: 1.5 });                // la lame qui fend
+      tone(6270, 0.15, 0.025, { at }); tone(8372, 0.11, 0.018, { at });                        // l'acier qui tinte
     },
-    multi(n) { [0, 2, 4].forEach((k, j) => pluck(note(5 + k + Math.min(n, 6)), 0.2, { t: j * 0.045, bright: 1 })); },
+    multi(n) {                                            // l'accord rave et le clap : plus il y a d'Ombres, plus il est haut (à 4 et à 7, la tonique)
+      if (!ac) return;
+      const t = ac.currentTime, f = note([4, 4, 4, 6, 7, 9, 11, 12][Math.min(n, 7)]) / 2;
+      stab(f, 0.3, 0.2, { at: t, chord: 1, q: 9, hold: 0.06 });
+      if (n >= 4) stab(f * 2, 0.24, 0.13, { at: t + 0.115, chord: 1, q: 9 });
+      clap(t, 0.5);
+    },
     armor() { tone(1250, 0.12, 0.1, { type: 'square' }); tone(1873, 0.16, 0.07, { type: 'square' }); noise(0.05, 0.2, { type: 'highpass', f: 5000 }); },
     boom() { noise(0.5, 0.5, { f: 900, to: 60 }); drum(50, 0.5, 0.55, { drop: 2.8, dt: 0.07 }); },
     hurt() { tone(260, 0.45, 0.32, { type: 'sawtooth', to: 50 }); noise(0.3, 0.35, { f: 1500, to: 100 }); },
     shoot() { tone(520, 0.09, 0.05, { type: 'square', to: 260 }); },
     slice() { tone(1400, 0.06, 0.06, { type: 'triangle', to: 700 }); },
     deny() { tone(110, 0.07, 0.08, { type: 'square' }); },
-    charge() { tone(1320, 0.05, 0.035); },
-    ready() { [0, 1, 2, 3].forEach((j) => pluck(note(10 + j * 2), 0.22, { t: j * 0.06 })); },
+    charge() { tone(note(12), 0.05, 0.035); },
+    ready() {                                             // la foudre est prête : trois notes qui montent, puis l'accord tenu
+      [7, 8, 10].forEach((n, j) => stab(note(n), 0.1, 0.13, { t: j * 0.06 }));
+      stab(note(7), 0.4, 0.16, { t: 0.18, chord: 1, q: 9, hold: 0.1 });
+      noise(0.26, 0.07, { type: 'highpass', f: 3000, to: 10000, atk: 0.2 });
+    },
     foudre() { noise(1.4, 0.7, { f: 3000, to: 80 }); drum(46, 1.2, 0.6, { drop: 1.95, dt: 0.1 }); noise(0.12, 0.5, { type: 'highpass', f: 2000 }); },
     zap(i) { tone(note(8 + (i % 7)), 0.12, 0.06, { type: 'sawtooth' }); },
-    comboLost() { tone(330, 0.15, 0.14, { type: 'triangle' }); tone(220, 0.25, 0.14, { t: 0.12, type: 'triangle' }); },
-    wave() {                                              // les bois s'accélèrent, puis le grand tambour
+    comboLost() { stab(note(4), 0.16, 0.06, { open: 5 }); stab(note(1), 0.34, 0.07, { t: 0.12, open: 3 }); },   // deux notes qui retombent, étouffées
+    wave() {                                              // la caisse claire s'emballe, le souffle monte, puis l'impact
       if (!ac) return;
       const t = ac.currentTime;
-      [0, 0.15, 0.27, 0.36, 0.43, 0.48, 0.52].forEach((d, j) => ka(t + d, 0.06 + j * 0.012, 0));
-      don(t + 0.6, 0.6, 0);
+      [0, 0.15, 0.27, 0.36, 0.43, 0.48, 0.52, 0.555].forEach((d, j) => snare(t + d, 0.25 + j * 0.05));
+      noise(0.6, 0.3, { at: t, type: 'bandpass', f: 500, to: 8000, q: 2.5, atk: 0.57 });
+      drum(50, 0.42, 0.6, { at: t + 0.6, drop: 3.4, dt: 0.05 });
+      stab(note(2), 0.45, 0.2, { at: t + 0.6, chord: 1, q: 9, hold: 0.08 });
+      noise(0.5, 0.2, { at: t + 0.6, type: 'highpass', f: 6500 });
     },
-    heart() { tone(660, 0.12, 0.2); tone(990, 0.3, 0.2, { t: 0.09 }); },
-    over() { if (!ac) return; [9, 7, 5, 3, 0].forEach((n, j) => pluck(note(n), 0.3, { t: j * 0.18 })); don(ac.currentTime + 0.95, 0.5, 0); },
-    record() { [5, 7, 9, 10, 12, 14].forEach((n, j) => pluck(note(n), 0.24, { t: j * 0.08, bright: 1 })); },
-    start() { if (!ac) return; ka(ac.currentTime, 0.12, 0); don(ac.currentTime + 0.04, 0.7, 0); },
+    heart() { [7, 10, 12].forEach((n, j) => stab(note(n), j === 2 ? 0.28 : 0.09, 0.1, { t: j * 0.06 })); },
+    over() {                                              // la chute : les notes s'assombrissent, puis tout s'éteint dans le grave
+      if (!ac) return;
+      const t = ac.currentTime;
+      [12, 10, 9, 7].forEach((n, j) => stab(note(n) / 2, 0.34, 0.16, { at: t + j * 0.17, open: 8 - j * 1.8 }));
+      stab(note(2) / 2, 0.9, 0.2, { at: t + 0.68, chord: 1, open: 4, hold: 0.15 });
+      tone(104, 1.2, 0.4, { at: t + 0.68, to: 30 });
+      noise(1.1, 0.25, { at: t + 0.68, f: 2400, to: 60 });
+    },
+    record() {                                            // record battu : la montée, puis l'accord et le clap
+      if (!ac) return;
+      const t = ac.currentTime;
+      [2, 4, 5, 7, 9, 10].forEach((n, j) => stab(note(n), 0.11, 0.12, { at: t + j * 0.07 }));
+      stab(note(7), 0.55, 0.2, { at: t + 0.42, chord: 1, q: 9, hold: 0.12 });
+      clap(t + 0.42, 0.5);
+    },
+    start() {                                             // c'est parti : le pied, l'accord, le souffle
+      if (!ac) return;
+      const t = ac.currentTime;
+      drum(50, 0.3, 0.6, { at: t, drop: 3.4, dt: 0.045 });
+      stab(note(2), 0.34, 0.2, { at: t, chord: 1, q: 9, hold: 0.08 });
+      noise(0.3, 0.14, { at: t, type: 'highpass', f: 2500, to: 11000 });
+    },
   };
 
   function setMood(m) {
@@ -375,7 +452,7 @@ const Sound = (() => {
   const info = () => ({ state: ac ? ac.state : 'off', step, mood, notes: plucks.size, music: trackOn() ? 'morceau' : 'synthe', lost: trackKo,
                         track: track ? { t: +track.currentTime.toFixed(3), vol: +track.volume.toFixed(3), paused: track.paused, muted: track.muted,
                                          ready: track.readyState, dur: +(track.duration || 0).toFixed(3), loop: track.loop } : null });
-  const tap = () => { if (!ac) return null; const an = ac.createAnalyser(); an.fftSize = 2048; master.connect(an); return { an, comp, mus: musBus, sfx: sfxBus }; };
+  const tap = () => { if (!ac) return null; const an = ac.createAnalyser(); an.fftSize = 2048; limit.connect(an); return { an, comp, mus: musBus, sfx: sfxBus }; };
   if (wantTrack) trackLoad();
   return { init, fx, setMood, beat, toggleMute, isMuted: () => muted, hush, info, tap, swap, music };
 })();
@@ -957,7 +1034,7 @@ function addOd(n) {
 }
 function milestone(c) {
   const m = MILES[c];
-  if (m) { say(m + ' !', 'COMBO x' + c); sfx.multi(5); }
+  if (m) { say(m + ' !', 'COMBO x' + c); sfx.multi(4); }
 }
 function hit(e, cause, dx, dy) {
   if (e.dead) return;
@@ -990,7 +1067,7 @@ function kill(e, cause, dx, dy) {
     if (cause === 'dash') { P.n++; gainCharge(); }
     else if (cause === 'boom') { boomN++; boomT = 0.35; }
     if (cause !== 'foudre') addOd(1);
-    sfx.kill(combo);
+    sfx.kill(combo, cause);
     milestone(combo);
     hitStop = Math.min(0.11, Math.max(hitStop, 0) + (cause === 'dash' ? 0.032 : 0.012));
     addShake(0.16);
